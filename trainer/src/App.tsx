@@ -1,4 +1,4 @@
-import { useEffect, useReducer, useRef, useState } from "react";
+import { useReducer, useState } from "react";
 import type { Answer, TrainingSet } from "./domain";
 import { calculateProgress, isAnswered } from "./domain";
 import { attemptReducer, initialAttemptState } from "./attempt";
@@ -6,26 +6,26 @@ import { AttemptReview } from "./AttemptReview";
 import { ResultView } from "./ResultView";
 import { TaskCard } from "./TaskCard";
 import { TaskList } from "./TaskList";
-import { trainingSet } from "./trainingSet";
 import {
-    ApiError, createAttempt, deleteAnswer, getAttempt, getResult, getSet, putAnswer, submitAttempt,
-    type ServerAttempt, type ServerResult,
+    configureApi, createAttempt, deleteAnswer, getAttempt, getAvailableSets, getResult, putAnswer, submitAttempt,
+    type AvailableSet, type ServerAttempt, type ServerResult,
 } from "./trainerApi";
-
-const ATTEMPT_KEY = `trainer:attemptId:${trainingSet.id}`;
 
 export function App() {
     const [module, setModule] = useState<TrainingSet | null>(null);
     const [serverAttempt, setServerAttempt] = useState<ServerAttempt | null>(null);
     const [result, setResult] = useState<ServerResult | null>(null);
     const [state, dispatch] = useReducer(attemptReducer, initialAttemptState);
-    const [phase, setPhase] = useState<"loading" | "ready">("loading");
+    const [address, setAddress] = useState("http://localhost:3001");
+    const [code, setCode] = useState("");
+    const [catalog, setCatalog] = useState<AvailableSet[]>([]);
+    const [connected, setConnected] = useState(false);
+    const [restoreBlocked, setRestoreBlocked] = useState(false);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [notice, setNotice] = useState<string | null>(null);
     const [retry, setRetry] = useState<(() => Promise<void>) | null>(null);
     const [demoFailure, setDemoFailure] = useState(false);
-    const started = useRef(false);
 
     async function run(operation: () => Promise<void>) {
         setBusy(true);
@@ -38,11 +38,13 @@ export function App() {
             setRetry(() => operation);
         } finally {
             setBusy(false);
-            setPhase("ready");
         }
     }
 
     function showAttempt(attempt: ServerAttempt, taskId: string) {
+        const selected = catalog.find((set) => set.id === attempt.setId);
+        setModule({ id: attempt.setId, title: selected?.title ?? "Выбранный модуль", tasks: attempt.tasks });
+        dispatch({ type: "setLoaded", tasks: attempt.tasks });
         setServerAttempt(attempt);
         dispatch({ type: "restored", draft: {
             version: 1, setId: attempt.setId, taskId,
@@ -50,55 +52,44 @@ export function App() {
         } });
     }
 
-    async function load() {
-        const loaded = await getSet(trainingSet.id);
-        setModule(loaded);
-        dispatch({ type: "setLoaded", tasks: loaded.tasks });
-        let id: string | null = null;
-        try {
-            id = window.localStorage.getItem(ATTEMPT_KEY);
-        } catch {
-            setNotice("Хранилище недоступно. После перезагрузки потребуется новая попытка.");
-        }
-        if (!id) {
-            setNotice("Нет сохранённого attemptId. Создайте попытку, чтобы отправлять ответы серверу.");
-            return;
-        }
-        let attempt: ServerAttempt;
-        try {
-            attempt = await getAttempt(id);
-        } catch (reason) {
-            if (reason instanceof ApiError && reason.status === 404) {
-                try { window.localStorage.removeItem(ATTEMPT_KEY); } catch { /* хранилище может быть недоступно */ }
-                setNotice("Сервер больше не знает эту попытку. Восстановить подтверждённые ответы нельзя; создайте новую.");
-                return;
+    function connect() {
+        setConnected(false);
+        setNotice(null);
+        setCatalog([]);
+        setModule(null);
+        setServerAttempt(null);
+        setResult(null);
+        setRestoreBlocked(false);
+        void run(async () => {
+            configureApi(address, code);
+            const received = await getAvailableSets();
+            setCatalog(received.sets);
+            setConnected(true);
+            if (received.currentAttemptId) {
+                setRestoreBlocked(true);
+                const attempt = await getAttempt(received.currentAttemptId);
+                if (!received.sets.some((set) => set.id === attempt.setId)) throw new Error("Попытка относится к недоступному модулю.");
+                setModule({ id: attempt.setId, title: received.sets.find((set) => set.id === attempt.setId)!.title, tasks: attempt.tasks });
+                dispatch({ type: "setLoaded", tasks: attempt.tasks });
+                setServerAttempt(attempt);
+                dispatch({ type: "restored", draft: { version: 1, setId: attempt.setId, taskId: attempt.tasks[0]?.id ?? "", answers: attempt.answers, status: attempt.status } });
+                if (attempt.status === "submitted") setResult(await getResult(attempt.id));
+                setRestoreBlocked(false);
+                setNotice("Подтверждённая попытка загружена с сервера.");
             }
-            throw reason;
-        }
-        if (attempt.setId !== loaded.id) throw new Error("Попытка относится к другому модулю.");
-        showAttempt(attempt, loaded.tasks[0]?.id ?? "");
-        setNotice("Попытка и подтверждённые ответы загружены с сервера.");
-        if (attempt.status === "submitted") setResult(await getResult(attempt.id));
+        });
     }
 
-    useEffect(() => {
-        if (started.current) return;
-        started.current = true;
-        void run(load);
-    }, []);
-
-    async function start() {
-        if (!module) return;
-        await run(async () => {
-            const attempt = await createAttempt(module.id);
-            showAttempt(attempt, module.tasks[0]?.id ?? "");
+    function start(set: AvailableSet) {
+        void run(async () => {
+            const attempt = await createAttempt(set.id);
+            if (attempt.setId !== set.id) throw new Error("Сервер вернул попытку другого модуля.");
+            setModule({ id: set.id, title: set.title, tasks: attempt.tasks });
+            dispatch({ type: "setLoaded", tasks: attempt.tasks });
+            setServerAttempt(attempt);
+            dispatch({ type: "restored", draft: { version: 1, setId: attempt.setId, taskId: attempt.tasks[0]?.id ?? "", answers: attempt.answers, status: attempt.status } });
             setResult(null);
             setNotice("Попытка создана на сервере.");
-            try {
-                window.localStorage.setItem(ATTEMPT_KEY, attempt.id);
-            } catch {
-                setNotice("Попытка создана, но attemptId не сохранился в браузере. После перезагрузки восстановление не сработает.");
-            }
         });
     }
 
@@ -162,16 +153,23 @@ export function App() {
     return (
         <main>
             <h1>{module?.title ?? "Тренажёр веб-программирования"}</h1>
-            {phase === "loading" && <p>Загрузка модуля и попытки с сервера…</p>}
+            <section aria-label="Подключение к серверу">
+                <h2>Подключение</h2>
+                <label>Адрес API <input value={address} disabled={busy} onChange={(event) => { setAddress(event.target.value); setConnected(false); setModule(null); setServerAttempt(null); }} /></label>
+                <label>Код доступа <input value={code} disabled={busy} onChange={(event) => { setCode(event.target.value); setConnected(false); setModule(null); setServerAttempt(null); }} /></label>
+                <button type="button" disabled={busy} onClick={connect}>Подключиться</button>
+            </section>
             {notice && <p role="status">{notice}</p>}
             {error && <section className="storage-warning" role="alert">
-                <p>Ошибка: {error} Локальный ввод остался на экране; сервер его не подтвердил.</p>
+                <p>Ошибка: {error} Действие не подтверждено сервером.</p>
                 {retry && <button type="button" disabled={busy} onClick={() => void run(retry)}>Повторить запрос</button>}
             </section>}
             {busy && <p role="status">Идёт запрос к серверу…</p>}
-            {phase === "ready" && module && !serverAttempt && (
-                <button type="button" disabled={busy} onClick={() => void start()}>Создать попытку</button>
-            )}
+            {connected && !serverAttempt && <section aria-label="Доступные модули">
+                <h2>Доступные модули</h2>
+                {restoreBlocked ? <p role="alert">Не удалось прочитать текущую попытку. Повторите подключение; новая попытка не будет выдана за продолжение.</p> :
+                    catalog.length ? <ul>{catalog.map((set) => <li key={set.id}>{set.title} — заданий: {set.taskCount} <button type="button" disabled={busy} onClick={() => start(set)}>Начать модуль</button></li>)}</ul> : <p>Нет доступных модулей.</p>}
+            </section>}
             {module && serverAttempt && <>
                 <p>Количество заданий: {tasks.length}</p>
                 <p aria-live="polite">Прогресс: {progress.answered} из {progress.total}</p>
@@ -180,7 +178,6 @@ export function App() {
                     <AttemptReview tasks={tasks} answers={answers} submitted onClear={clearAnswer} />
                     {result ? <ResultView result={result} tasks={tasks} /> :
                         <button type="button" disabled={busy} onClick={() => void run(async () => setResult(await getResult(serverAttempt.id)))}>Загрузить результат</button>}
-                    <button type="button" disabled={busy} onClick={() => void start()}>Начать новую попытку</button>
                 </> : <>
                     <TaskList tasks={tasks} currentId={currentTask?.id ?? ""} unansweredIds={unansweredIds}
                         onSelect={(id) => dispatch({ type: "moved", index: tasks.findIndex((task) => task.id === id) })} />

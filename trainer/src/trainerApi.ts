@@ -1,12 +1,25 @@
 import type { Answer, Task, TrainingSet } from "./domain";
 
-const BASE = "http://localhost:3001/api";
+let base = "http://localhost:3001";
+let accessCode = "";
+
+export function configureApi(address: string, code: string) {
+    const url = new URL(address.trim());
+    if (!/^https?:$/.test(url.protocol)) throw new ApiError("Укажите адрес http или https.");
+    base = url.href.replace(/\/$/, "");
+    accessCode = code.trim();
+    if (!accessCode) throw new ApiError("Введите код доступа.");
+}
+
+export type AvailableSet = { id: string; title: string; taskCount: number };
+export type Catalog = { sets: AvailableSet[]; currentAttemptId: string | null };
 
 export type ServerAttempt = {
     id: string;
     setId: string;
     status: "in-progress" | "submitted";
     answers: Answer[];
+    tasks: Task[];
 };
 
 export type ResultItem = {
@@ -62,10 +75,21 @@ function asSet(value: unknown): TrainingSet {
 function asAttempt(value: unknown): ServerAttempt {
     if (!record(value) || typeof value.id !== "string" || typeof value.setId !== "string" ||
         (value.status !== "in-progress" && value.status !== "submitted") ||
-        !Array.isArray(value.answers) || !value.answers.every(validAnswer)) {
+        !Array.isArray(value.answers) || !value.answers.every(validAnswer) ||
+        !Array.isArray(value.tasks) || !value.tasks.every(validTask)) {
         throw new ApiError("Сервер вернул неверный формат попытки.");
     }
     return value as ServerAttempt;
+}
+
+function asCatalog(value: unknown): Catalog {
+    if (!record(value) || !Array.isArray(value.sets) ||
+        !value.sets.every((set) => record(set) && typeof set.id === "string" &&
+            typeof set.title === "string" && typeof set.taskCount === "number") ||
+        !(value.currentAttemptId === null || typeof value.currentAttemptId === "string")) {
+        throw new ApiError("Сервер вернул неверный формат списка модулей.");
+    }
+    return value as Catalog;
 }
 
 function asResult(value: unknown): ServerResult {
@@ -85,7 +109,10 @@ function asResult(value: unknown): ServerResult {
 async function request(path: string, init?: RequestInit): Promise<unknown> {
     let response: Response;
     try {
-        response = await fetch(`${BASE}${path}`, init);
+        response = await fetch(`${base}/api${path}`, {
+            ...init,
+            headers: { ...Object.fromEntries(new Headers(init?.headers).entries()), "X-Access-Code": accessCode },
+        });
     } catch {
         throw new ApiError("Нет соединения с учебным сервером. Проверьте, что он запущен.");
     }
@@ -109,6 +136,7 @@ const json = (value: unknown): RequestInit => ({
 });
 
 export const getSet = async (id: string) => asSet(await request(`/sets/${encodeURIComponent(id)}`));
+export const getAvailableSets = async () => asCatalog(await request("/available-sets"));
 export const createAttempt = async (setId: string) => asAttempt(await request("/attempts", { method: "POST", ...json({ setId }) }));
 export const getAttempt = async (id: string) => asAttempt(await request(`/attempts/${encodeURIComponent(id)}`));
 export const putAnswer = async (id: string, answer: Answer, demoFail = false) => asAttempt(await request(
